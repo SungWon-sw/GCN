@@ -36,6 +36,10 @@ train:
   emb_dim : 512
   max_depth : 20
   drop_ratio : 0.2
-  
+  # GCN+ 공식: fp32, EMA 없음, clip_grad_norm 1.0 (명시해서 암묵 기본값 제거)
+  amp: false
+  ema_decay: null
+  grad_clip: 1.0
+
 cuda:
   cuda_number: 8

@@ -25,34 +25,29 @@ from torch_geometric.utils import degree
 from torch_geometric.utils import scatter
 
 class GCNConv(MessagePassing):
-    """OGB-style GCN layer for the real AST graph (uses edge features)."""
+    """Official GCN+ `gcne` conv (LUOyk1999/GNNPlus, gcn_conv_layer_e.py).
 
-    def __init__(self, emb_dim, use_edge_attr=True):
+    Bias-free linear -> sum of relu(x_j + edge_emb) over neighbours -> + bias.
+    No degree normalisation and no self-loops (GCNConv(normalize=False,
+    add_self_loops=False) in the reference); self info enters via the layer
+    residual. `edge_attr` is the already-encoded edge embedding [E, D]
+    (None -> messages use x_j only).
+    """
+
+    def __init__(self, emb_dim):
         super().__init__(aggr='add')
-        self.linear       = nn.Linear(emb_dim, emb_dim)
-        self.root_emb     = nn.Embedding(1, emb_dim)
-        # use_edge_attr=false: edge features are ignored (messages use x_j only)
-        self.edge_encoder = nn.Linear(7, emb_dim) if use_edge_attr else None
+        self.lin  = nn.Linear(emb_dim, emb_dim, bias=False)
+        self.bias = nn.Parameter(torch.zeros(emb_dim))
 
-    def forward(self, x, edge_index, edge_attr):
-        x        = self.linear(x)
-        edge_emb = self.edge_encoder(edge_attr.float()) if self.edge_encoder is not None else None
+    def forward(self, x, edge_index, edge_attr=None):
+        x   = self.lin(x)
+        out = self.propagate(edge_index, x=x, edge_attr=edge_attr)
+        return out + self.bias
 
-        row, col       = edge_index
-        deg          = degree(row, x.size(0), dtype=torch.float32) + 1   # bf16 은 256 초과 정수 부정확
-        deg_inv_sqrt = deg.pow(-0.5)
-        deg_inv_sqrt = deg_inv_sqrt.masked_fill(torch.isinf(deg_inv_sqrt), 0)   # isolated node -> 0, not 1e9
-        norm = (deg_inv_sqrt[row] * deg_inv_sqrt[col]).to(x.dtype)
-
-        agg = self.propagate(edge_index, x=x, edge_attr=edge_emb, norm=norm)
-        root = F.relu(x + self.root_emb.weight) / deg.to(x.dtype).view(-1, 1)
-
-        return agg + root
-
-    def message(self, x_j, edge_attr, norm):
+    def message(self, x_j, edge_attr):
         if edge_attr is not None:
             x_j = x_j + edge_attr
-        return norm.view(-1, 1) * F.relu(x_j)
+        return F.relu(x_j)
 
 
 def make_norm(kind, dim):
@@ -136,12 +131,16 @@ class GCN(nn.Module):
         if self.use_pe:
             self.pe_encoder = nn.Linear(int(pe_cfg.get('dim', 16)), emb_dim)
 
-        self.convs = nn.ModuleList([GCNConv(emb_dim, use_edge_attr) for _ in range(num_layers)])
+        # GCN+ PPAEdge: one Linear(7 -> D) applied once, shared by all layers
+        self.edge_encoder = nn.Linear(7, emb_dim) if use_edge_attr else None
+
+        self.convs = nn.ModuleList([GCNConv(emb_dim) for _ in range(num_layers)])
         self.bns   = nn.ModuleList([make_norm(norm_kind, emb_dim) for _ in range(num_layers)])
 
-        # per-layer FFN with its own norm and skip connection: h = h + FFN(norm(h))
+        # GCN+ per-layer FFN (post-norm): h = norm1(h); h = h + FFN(h); h = norm2(h)
         if self.use_ffn:
-            self.ffn_norms = nn.ModuleList([make_norm(norm_kind, emb_dim) for _ in range(num_layers)])
+            self.ffn_norms  = nn.ModuleList([make_norm(norm_kind, emb_dim) for _ in range(num_layers)])  # norm1
+            self.ffn_norms2 = nn.ModuleList([make_norm(norm_kind, emb_dim) for _ in range(num_layers)])  # norm2
             self.ffns = nn.ModuleList([
                 nn.Sequential(
                     nn.Linear(emb_dim, ffn_ratio * emb_dim), nn.ReLU(),
@@ -170,10 +169,11 @@ class GCN(nn.Module):
 
         # post-MP 헤드 (GCN+ ppa: layers_post_mp=2). 1 이면 기존 선형 헤드와 동일.
         post_mp = max(int(model_cfg.get('post_mp_layers', 1)), 1)
+        # GCN+ MLPGraphHead: Dropout precedes every Linear
         head = []
         for _ in range(post_mp - 1):
-            head += [nn.Linear(emb_dim, emb_dim), nn.ReLU()]
-        head.append(nn.Linear(emb_dim, num_classes))
+            head += [nn.Dropout(drop_ratio), nn.Linear(emb_dim, emb_dim), nn.ReLU()]
+        head += [nn.Dropout(drop_ratio), nn.Linear(emb_dim, num_classes)]
         self.graph_pred_linear = nn.Sequential(*head)
 
     # ----------------------------------------------------------------------
@@ -209,19 +209,23 @@ class GCN(nn.Module):
             torch.zeros(num_vn, dtype=torch.long, device=data.x.device))      # [num_vn, D]
 
 
+        edge_emb = (self.edge_encoder(data.edge_attr.float())
+                    if self.edge_encoder is not None else None)   # [E, D], shared by all layers
+
         for i in range(self.num_layers):
-            h_in = h                         # previous layer output (OGB-ref skip target)
+            h_in = h                         # previous layer output (GCN+ residual target)
             h = h + scatter(vn[inc_vn], inc_node, dim=0, dim_size=N, reduce='mean')
                                              # inject hub state
-            h = self.convs[i](h, data.edge_index, data.edge_attr)
+            h = self.convs[i](h, data.edge_index, edge_emb)
             h = self.bns[i](h)
-            h = F.dropout(F.relu(h) if i < self.num_layers - 1 else h,
-                          self.drop_ratio, training=self.training)
+            h = F.dropout(F.relu(h), self.drop_ratio, training=self.training)  # act in every layer
             if self.backbone_residual:
-                h = h + h_in                 # skip around inject+conv+bn+dropout
+                h = h + h_in                 # skip around inject+conv+bn+act+dropout
             if self.use_ffn:
-                h = h + F.dropout(self.ffns[i](self.ffn_norms[i](h)),
+                h = self.ffn_norms[i](h)                                 # norm1 (stays in the residual stream)
+                h = h + F.dropout(self.ffns[i](h),
                                   self.drop_ratio, training=self.training)
+                h = self.ffn_norms2[i](h)                                # norm2
 
             if i < self.num_layers - 1:
                 # pool real nodes into their hub, refine, diffuse over centroid tree
