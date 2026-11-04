@@ -61,6 +61,13 @@ def make_norm(kind, dim):
     raise ValueError(f"model.norm must be 'batch', 'layer' or 'none', got {kind!r}")
 
 
+class L2Norm(nn.Module):
+    """x / max(||x||_2, eps) per row (GraphGym `cfg.gnn.l2norm`)."""
+
+    def forward(self, x):
+        return F.normalize(x, p=2, dim=1)
+
+
 class GCNConvVN(MessagePassing):
     """GCN layer for the centroid tree of virtual nodes (no edge features).
 
@@ -167,13 +174,15 @@ class GCN(nn.Module):
         self.subbns = nn.ModuleList(
             [nn.BatchNorm1d(emb_dim) for _ in range(n_vn_blocks * num_sublayers)])
 
-        # post-MP 헤드 (GCN+ ppa: layers_post_mp=2). 1 이면 기존 선형 헤드와 동일.
+        # post-MP 헤드. GNNPlus ppa.yaml 은 `head: default` -> PyG GraphGym GNNGraphHead (MLP).
+        # 은닉층마다 Linear(bias 없음) -> BN -> Dropout -> ReLU -> L2 정규화(cfg.gnn.l2norm=True 기본),
+        # 마지막은 Linear(bias) 하나 (dropout/BN/L2 없음). post_mp_layers=1 이면 Linear 하나.
         post_mp = max(int(model_cfg.get('post_mp_layers', 1)), 1)
-        # GCN+ MLPGraphHead: Dropout precedes every Linear
         head = []
         for _ in range(post_mp - 1):
-            head += [nn.Dropout(drop_ratio), nn.Linear(emb_dim, emb_dim), nn.ReLU()]
-        head += [nn.Dropout(drop_ratio), nn.Linear(emb_dim, num_classes)]
+            head += [nn.Linear(emb_dim, emb_dim, bias=False), nn.BatchNorm1d(emb_dim),
+                     nn.Dropout(drop_ratio), nn.ReLU(), L2Norm()]
+        head.append(nn.Linear(emb_dim, num_classes))
         self.graph_pred_linear = nn.Sequential(*head)
 
     # ----------------------------------------------------------------------
