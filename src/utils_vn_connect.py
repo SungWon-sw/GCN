@@ -233,11 +233,27 @@ def build_centroid_forest(adj):
     return centroid_edges
 
 
-def add_ppa_virtual_nodes(data):
-    """원본 PPA 그래프에 node feature와 VN 필드 추가."""
+def add_ppa_virtual_nodes(data, mode='tcd'):
+    """원본 PPA 그래프에 node feature와 VN 필드 추가.
+
+    mode='tcd'    : bag 마다 VN + centroid-tree 간선 (기본)
+    mode='global' : 그래프당 VN 1개(모든 노드와 연결), VN 간 간선 없음 (일반 virtual node 기준선)
+    """
     n = int(data.num_nodes)
     if n == 0:
         raise ValueError('노드가 없는 그래프는 지원하지 않습니다.')
+    if mode == 'global':
+        result = VNData(**data.to_dict())
+        result.num_nodes = n
+        if result.get('x', None) is None:
+            result.x = torch.zeros(n, dtype=torch.long)
+        result.vn_edge_index = torch.empty((2, 0), dtype=torch.long)
+        result.vn_incidence = torch.stack([torch.arange(n, dtype=torch.long),
+                                           torch.zeros(n, dtype=torch.long)])
+        result.num_vn = torch.tensor(1)
+        return result
+    if mode != 'tcd':
+        raise ValueError(f"vn_mode must be 'tcd' or 'global', got {mode!r}")
 
     # 기존 tree_decomposition() 재사용 후 중복 bag 병합 (width 불변, VN 수 감소)
     edges = data.edge_index.t().cpu().tolist()

@@ -2,6 +2,7 @@
 data:
   dataset_name: "ogbg-ppa"
   dir: "./"
+  vn_mode: tcd             # tcd (bag VN + centroid tree) | global (그래프당 VN 1개, 일반 virtual node)
 
 # 모델 아키텍처 관련
 model:

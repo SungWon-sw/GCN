@@ -40,7 +40,7 @@ def prepare_dataset(cfg):
         root=cfg['data']['dir'],
     )
     split_idx = dataset.get_idx_split()
-    cached_dataset = CachedVNDataset(dataset)
+    cached_dataset = CachedVNDataset(dataset, cfg['data'].get('vn_mode', 'tcd'))
     print(f'VN cache: {cached_dataset.cache_dir} (compute once on first access)')
 
     cached_dataset = apply_pe(cached_dataset, cfg)

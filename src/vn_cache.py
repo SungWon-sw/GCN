@@ -19,9 +19,11 @@ class CachedVNDataset(Dataset):
     Cache identity includes the VN implementation and processed-file metadata.
     """
 
-    def __init__(self, dataset):
+    def __init__(self, dataset, mode='tcd'):
         self.dataset = dataset
+        self.mode = mode
         fingerprint = hashlib.sha256(b'ppa-vn-cache-v2')
+        fingerprint.update(mode.encode())
         fingerprint.update(Path(utils_vn_connect.__file__).read_bytes())
         for filename in dataset.processed_paths:
             path = Path(filename).resolve()
@@ -49,7 +51,7 @@ class CachedVNDataset(Dataset):
         try:
             fields = torch.load(path, map_location='cpu', weights_only=True)
         except FileNotFoundError:
-            result = add_ppa_virtual_nodes(data)
+            result = add_ppa_virtual_nodes(data, self.mode)
             fields = {
                 key: getattr(result, key)
                 for key in ('vn_edge_index', 'vn_incidence', 'num_vn')
