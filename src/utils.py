@@ -3,7 +3,7 @@ import multiprocessing as mp
 import torch
 import numpy as np
 
-from utils_centroid import get_centroid_tree
+from utils_centroid import build_centroid_forest
 
 class ASTNodeEncoder(torch.nn.Module):
     """
@@ -88,15 +88,14 @@ def augment_edge_with_leaf_edge(data):
     return data
 from torch_geometric.data import InMemoryDataset
 
-def centroid(tree_data):
-    n = len(tree_data)
-    edge_data = []
-
-    for i in range(n):
-        edge_data.append([i,tree_data[i]])
-
-    tree_ans = get_centroid_tree(n, edge_data)
-    return tree_ans
+def centroid(edge_index_np, num_nodes):
+    """AST 간선(양방향)으로 인접 리스트를 만들어 centroid tree 간선 (parent, child) 목록을 반환."""
+    adj = [[] for _ in range(num_nodes)]
+    for u, v in zip(*edge_index_np.tolist()):
+        if u < v:   # 양방향 중 한 번만 사용
+            adj[u].append(v)
+            adj[v].append(u)
+    return build_centroid_forest(adj)
 
 def data_put_edge(data, tree):
     col, row = [], []
@@ -116,37 +115,6 @@ def data_put_edge(data, tree):
     return data
 
 
-def _traverse_ast_from_edges(edges, num_nodes):
-    ret = list(0 for _ in range(num_nodes))
-
-    visited = [False] * num_nodes
-    stack = [(0, 0)]
-    adj = [[] for _ in range(num_nodes)]
-
-    for i in range(edges.shape[1]):
-        src = edges[0, i]
-        dst = edges[1, i]
-        adj[src].append(dst)
-
-    while stack:
-        curr, prev = stack.pop()
-        visited[curr] = True
-
-        ret[curr] = prev
-
-        for neighbor in reversed(adj[curr]):
-            if not visited[neighbor]:
-                stack.append((neighbor, curr))
-
-    return ret
-
-
-def traverse_ast(data):
-    # [수정 구간] 텐서를 넘파이 배열로 변환 후, C-level 속도로 루프 수행
-    edges = data.edge_index.cpu().numpy()
-    return _traverse_ast_from_edges(edges, data.num_nodes)
-
-
 class CustomEasyDataset(InMemoryDataset):
     def __init__(self, data_list):
         super().__init__(None)
@@ -158,20 +126,25 @@ def _compute_centroid_tree(payload):
     경계를 넘지 않게 한다 — torch의 공유메모리 텐서 리듀서(fd 고갈, file_system 방식의
     디스크 I/O 오버헤드)를 아예 타지 않으므로 더 빠르고 안전하다."""
     edge_index_np, num_nodes = payload
-    ret = _traverse_ast_from_edges(edge_index_np, num_nodes)
-    return centroid(ret)
+    return centroid(edge_index_np, num_nodes)
 
 
 def convert_into_easy(dataset, num_workers, chunksize=16):
     raw_list = [dataset[idx] for idx in range(len(dataset))]
     # 워커에는 계산에 필요한 edge_index(numpy)와 num_nodes만 보낸다.
-    light_iter = ((d.edge_index.cpu().numpy(), d.num_nodes) for d in raw_list)
+    # edge_attr[:, 0] == 0 이 AST 간선 (next-token 간선이 있어도 트리에서 제외)
+    light_iter = ((d.edge_index[:, d.edge_attr[:, 0] == 0].cpu().numpy(), d.num_nodes) for d in raw_list)
 
     if num_workers <= 1:
         trees = [_compute_centroid_tree(payload) for payload in light_iter]
     else:
         with mp.Pool(processes=num_workers) as pool:
             trees = list(pool.imap(_compute_centroid_tree, light_iter, chunksize=chunksize))
+
+    num_tree_edges = sum(len(t) for t in trees)
+    num_nodes_total = sum(d.num_nodes for d in raw_list)
+    print(f"centroid edges: {num_tree_edges} (nodes {num_nodes_total}, graphs {len(raw_list)})")
+    assert num_tree_edges == num_nodes_total - len(raw_list), "AST centroid tree 간선 수가 노드 수 - 그래프 수와 다름"
 
     # 텐서 재조립(data_put_edge)은 메인 프로세스에서 — 단순 concat이라 가볍다.
     new_data_list = [data_put_edge(raw_list[i].clone(), trees[i]) for i in range(len(raw_list))]
